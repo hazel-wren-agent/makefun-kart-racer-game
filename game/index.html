@@ -99,7 +99,7 @@ function makeKart(i, isPlayer) {
     i, name: NAMES[i], color: COLORS[i], isPlayer,
     x: p.x, y: p.y, ang: p.ang, speed: 0,
     dist: startDist, lap: 1, lapStart: 0, lastLap: 0, bestLap: 0,
-    finished: false, finishTime: 0, item: null, boostT: 0, spinT: 0,
+    finished: false, finishTime: 0, item: null, boostT: 0, spinT: 0, lapCooldown: 4,
     skill: 0.86 + rand() * 0.16, wobble: rand() * Math.PI * 2, latTarget: lat * 0.5
   };
 }
@@ -209,7 +209,9 @@ function stepKart(k, dt) {
   // progress + laps (use centreline distance, unwrapped by lap)
   const prev = k.dist;
   let nd = near.d;
-  if (prev > TRACK_LEN - 120 && nd < 120) { // crossed the line forward
+  if (k.lapCooldown > 0) k.lapCooldown -= dt;
+  if (prev > TRACK_LEN - 120 && nd < 120 && k.lapCooldown <= 0 && raceClock - k.lapStart > 5) { // crossed the line forward
+    k.lapCooldown = 4;
     k.lap++;
     k.lastLap = raceClock - k.lapStart; k.lapStart = raceClock;
     if (!k.bestLap || k.lastLap < k.bestLap) k.bestLap = k.lastLap;
@@ -428,7 +430,7 @@ if (shot === 'start') {
     for (const k of karts) { if (!k.isPlayer) stepKart(k, step); else {
       p.x += Math.cos(p.ang) * p.speed * step; p.y += Math.sin(p.ang) * p.speed * step;
       const nr = nearestOnTrack(p.x, p.y);
-      if (p.dist > TRACK_LEN - 120 && nr.d < 120) { p.lap++; p.lastLap = raceClock - p.lapStart; p.lapStart = raceClock; p.bestLap = p.lastLap; }
+      if (p.dist > TRACK_LEN - 120 && nr.d < 120 && raceClock - p.lapStart > 5) { p.lap++; p.lastLap = raceClock - p.lapStart; p.lapStart = raceClock; p.bestLap = p.lastLap; }
       p.dist = nr.d;
     } }
     if (t > 12 && !player().item) player().item = 'star';
@@ -452,7 +454,7 @@ if (shot === 'start') {
         k.speed += (262 - k.speed) * Math.min(1, step * 1.8);
         k.x += Math.cos(k.ang) * k.speed * step; k.y += Math.sin(k.ang) * k.speed * step;
         const nr = nearestOnTrack(k.x, k.y);
-        if (k.dist > TRACK_LEN - 120 && nr.d < 120) {
+        if (k.dist > TRACK_LEN - 120 && nr.d < 120 && raceClock - k.lapStart > 5) {
           k.lap++; k.lastLap = raceClock - k.lapStart; k.lapStart = raceClock;
           if (!k.bestLap || k.lastLap < k.bestLap) k.bestLap = k.lastLap;
           if (k.lap > TOTAL_LAPS && !k.finished) { k.finished = true; k.finishTime = raceClock; }
