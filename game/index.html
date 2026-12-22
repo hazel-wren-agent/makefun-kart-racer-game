@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moonberry Kart Dash</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#1b1035; }
+  #game { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="Moonberry Kart Dash: a top-down kart race. Drive with arrow keys or WASD, use an item with Space."></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+// Moonberry Kart Dash — an original top-down kart racer in one file.
+// A berry-moon circuit at night: 8 karts, 3 laps, item pods on the road,
+// position and lap timing, and a finish line you can cross first.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const statusEl = document.getElementById('status');
+
+// ---------- deterministic rng (seeded, so screenshots are stable) ----------
+function mulberry(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const seed = parseInt(params.get('seed') || '7', 10) || 7;
+const shot = params.get('shot') || '';
+const rand = mulberry(seed * 1000 + 17);
+
+// ---------- track: a closed loop of waypoints around a berry moon lake ----------
+const PTS = [
+  [640,120],[830,105],[1010,150],[1135,265],[1120,420],[990,540],[800,610],
+  [610,585],[445,635],[285,575],[165,440],[175,275],[300,165],[465,105]
+];
+const ROAD = 92; // half width of the road surface
+// precompute segment lengths and cumulative distance
+const SEGS = [];
+let TRACK_LEN = 0;
+for (let i = 0; i < PTS.length; i++) {
+  const a = PTS[i], b = PTS[(i + 1) % PTS.length];
+  const len = Math.hypot(b[0]-a[0], b[1]-a[1]);
+  SEGS.push({ a, b, len, start: TRACK_LEN });
+  TRACK_LEN += len;
+}
+function pointAt(dist, lateral) {
+  let d = ((dist % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+  for (const s of SEGS) {
+    if (d <= s.start + s.len || s === SEGS[SEGS.length-1]) {
+      const t = s.len ? Math.min(1, Math.max(0, (d - s.start) / s.len)) : 0;
+      const x = s.a[0] + (s.b[0]-s.a[0]) * t;
+      const y = s.a[1] + (s.b[1]-s.a[1]) * t;
+      const dx = (s.b[0]-s.a[0]) / (s.len || 1), dy = (s.b[1]-s.a[1]) / (s.len || 1);
+      return { x: x + (-dy) * lateral, y: y + dx * lateral, dx, dy, ang: Math.atan2(dy, dx) };
+    }
+  }
+}
+function nearestOnTrack(x, y) {
+  // coarse-to-fine search for the closest centreline sample
+  let best = { d: 0, distSq: Infinity, lateral: 0 };
+  for (let step = 0; step < 2; step++) {
+    const span = step === 0 ? TRACK_LEN : 90;
+    const from = step === 0 ? 0 : best.d - 45;
+    const n = step === 0 ? 220 : 60;
+    for (let i = 0; i <= n; i++) {
+      const d = from + (span * i) / n;
+      const p = pointAt(d, 0);
+      const ds = (p.x-x)*(p.x-x) + (p.y-y)*(p.y-y);
+      if (ds < best.distSq) {
+        const lat = (x-p.x)*(-p.dy) + (y-p.y)*(p.dx);
+        best = { d: ((d % TRACK_LEN)+TRACK_LEN)%TRACK_LEN, distSq: ds, lateral: lat };
+      }
+    }
+  }
+  return best;
+}
+
+// ---------- karts ----------
+const NAMES = ['YOU','MOMO','PIKO','LUNA','TARO','SUKI','REN','AOI'];
+const COLORS = ['#ff5d8f','#ffb84d','#7ee081','#5db9ff','#c792ff','#ffdf5d','#5de8d2','#ff8a5d'];
+const TOTAL_LAPS = 3;
+function makeKart(i, isPlayer) {
+  // grid: two columns behind the start line (dist 0), staggered
+  const row = Math.floor(i / 2), col = i % 2;
+  const startDist = -30 - row * 46;
+  const lat = col === 0 ? -34 : 34;
+  const p = pointAt(startDist, lat);
+  return {
+    i, name: NAMES[i], color: COLORS[i], isPlayer,
+    x: p.x, y: p.y, ang: p.ang, speed: 0,
+    dist: startDist, lap: 1, lapStart: 0, lastLap: 0, bestLap: 0,
+    finished: false, finishTime: 0, item: null, boostT: 0, spinT: 0,
+    skill: 0.86 + rand() * 0.16, wobble: rand() * Math.PI * 2, latTarget: lat * 0.5
+  };
+}
+let karts = [];
+function resetRace() {
+  karts = [];
+  for (let i = 0; i < 8; i++) karts.push(makeKart(i, i === 0));
+  items.forEach(it => { it.taken = false; it.respawn = 0; });
+  raceT = 0; state = 'title'; countdown = 0; playerRank = 8;
+}
+const player = () => karts[0];
+
+// ---------- items on the road ----------
+const items = [];
+for (let k = 0; k < 10; k++) {
+  const d = (TRACK_LEN / 10) * k + 160;
+  items.push({ dist: d, lat: (k % 3 - 1) * 38, kind: k % 2 ? 'star' : 'berry', taken: false, respawn: 0, bob: rand()*6 });
+}
+const bananas = [];
+
+// ---------- input ----------
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if (state === 'title' && (e.key === 'Enter' || e.key === ' ')) startRace();
+  else if (state === 'done' && e.key === 'Enter') resetRace();
+  else if (state === 'race' && e.key === ' ') useItem();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+let touchSteer = 0, touchGas = false;
+cv.addEventListener('pointerdown', e => {
+  if (state === 'title') { startRace(); return; }
+  if (state === 'done') { resetRace(); return; }
+  touchGas = true; touchSteer = e.clientX < innerWidth/2 ? -1 : 1;
+});
+addEventListener('pointerup', () => { touchGas = false; touchSteer = 0; });
+
+// ---------- audio: tiny engine hum + pickup chime, no files ----------
+let AC = null;
+function beep(f, dur, type, vol) {
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'square'; o.frequency.value = f;
+    g.gain.setValueAtTime(vol || 0.05, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
+  } catch (e) { /* silent if audio unavailable */ }
+}
+
+// ---------- race state ----------
+let state = 'title'; // title | count | race | done
+let raceT = 0, countdown = 0, playerRank = 8, raceClock = 0;
+function startRace() { state = 'count'; countdown = 3.2; beep(440, .15, 'square', .06); }
+function useItem() {
+  const p = player();
+  if (!p.item) return;
+  if (p.item === 'star') { p.boostT = 1.6; beep(880, .25, 'sawtooth', .05); }
+  if (p.item === 'berry') { p.boostT = Math.max(p.boostT, .8); bananas.push({ x: p.x - Math.cos(p.ang)*30, y: p.y - Math.sin(p.ang)*30, by: 0 }); beep(660, .15, 'triangle', .06); }
+  p.item = null;
+}
+function fmt(t) {
+  if (!t || !isFinite(t)) return '--:--.-';
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+function totalDist(k) { return (k.lap - 1) * TRACK_LEN + k.dist; }
+function ranking() {
+  return [...karts].sort((a, b) => (a.finished && b.finished) ? a.finishTime - b.finishTime
+    : a.finished ? -1 : b.finished ? 1 : totalDist(b) - totalDist(a));
+}
+
+// ---------- update ----------
+function stepKart(k, dt) {
+  if (k.finished) { k.speed = Math.max(0, k.speed - 60*dt); }
+  const near = nearestOnTrack(k.x, k.y);
+  const offRoad = Math.abs(near.lateral) > ROAD - 14;
+  const maxSp = (k.isPlayer ? 265 : 252 * k.skill) * (offRoad ? 0.45 : 1) * (k.boostT > 0 ? 1.45 : 1);
+  if (k.isPlayer && state === 'race') {
+    const gas = keys['arrowup'] || keys['w'] || touchGas;
+    const brake = keys['arrowdown'] || keys['s'];
+    if (gas) k.speed += 190 * dt;
+    if (brake) k.speed -= 260 * dt;
+    if (!gas && !brake) k.speed -= 55 * dt;
+    const steer = ((keys['arrowleft'] || keys['a']) ? -1 : 0) + ((keys['arrowright'] || keys['d']) ? 1 : 0) + touchSteer;
+    if (Math.abs(k.speed) > 4) k.ang += steer * 2.35 * dt * Math.sign(k.speed);
+  } else if (!k.isPlayer) {
+    // AI: aim at a point ahead on the centreline, with a personal lateral line
+    k.wobble += dt * 0.7;
+    const aim = pointAt(k.dist + 95, k.latTarget + Math.sin(k.wobble) * 16);
+    let want = Math.atan2(aim.y - k.y, aim.x - k.x);
+    let diff = want - k.ang;
+    while (diff > Math.PI) diff -= Math.PI*2;
+    while (diff < -Math.PI) diff += Math.PI*2;
+    k.ang += Math.max(-2.4*dt, Math.min(2.4*dt, diff * 5 * dt * 3));
+    const target = maxSp * (1 - Math.min(0.35, Math.abs(diff) * 0.35));
+    k.speed += (target - k.speed) * Math.min(1, dt * 1.6);
+    if (k.boostT <= 0 && rand() < dt * 0.05) k.boostT = 0.9; // rivals find boosts too
+  }
+  k.speed = Math.max(-70, Math.min(maxSp + 40, k.speed));
+  if (k.spinT > 0) { k.spinT -= dt; k.ang += 9 * dt; k.speed *= 0.92; }
+  if (k.boostT > 0) k.boostT -= dt;
+  k.x += Math.cos(k.ang) * k.speed * dt;
+  k.y += Math.sin(k.ang) * k.speed * dt;
+  k.x = Math.max(28, Math.min(W-28, k.x)); k.y = Math.max(28, Math.min(H-28, k.y));
+  // progress + laps (use centreline distance, unwrapped by lap)
+  const prev = k.dist;
+  let nd = near.d;
+  if (prev > TRACK_LEN - 120 && nd < 120) { // crossed the line forward
+    k.lap++;
+    k.lastLap = raceClock - k.lapStart; k.lapStart = raceClock;
+    if (!k.bestLap || k.lastLap < k.bestLap) k.bestLap = k.lastLap;
+    if (k.lap > TOTAL_LAPS && !k.finished) { k.finished = true; k.finishTime = raceClock; if (k.isPlayer) { state = 'done'; beep(1046, .4, 'triangle', .07); } }
+  }
+  k.dist = nd;
+  // item pickups
+  for (const it of items) {
+    if (it.taken) continue;
+    const ip = pointAt(it.dist, it.lat);
+    if (Math.hypot(ip.x-k.x, ip.y-k.y) < 30) {
+      it.taken = true; it.respawn = 6;
+      if (!k.item) k.item = it.kind;
+      if (k.isPlayer) beep(1174, .12, 'sine', .06);
+    }
+  }
+  for (const b of bananas) {
+    if (b.by !== k.i && Math.hypot(b.x-k.x, b.y-k.y) < 20 && k.spinT <= 0 && k.speed > 40) {
+      k.spinT = 0.9; b.dead = true; if (k.isPlayer) beep(196, .3, 'sawtooth', .06);
+    }
+  }
+}
+function update(dt) {
+  if (state === 'count') {
+    countdown -= dt;
+    if (countdown <= 0) { state = 'race'; raceClock = 0; karts.forEach(k => k.lapStart = 0); beep(880, .3, 'square', .07); }
+    return;
+  }
+  if (state !== 'race') return;
+  raceClock += dt; raceT += dt;
+  for (const k of karts) stepKart(k, dt);
+  for (let i = bananas.length-1; i >= 0; i--) if (bananas[i].dead) bananas.splice(i,1);
+  for (const it of items) if (it.taken) { it.respawn -= dt; if (it.respawn <= 0) it.taken = false; }
+  playerRank = ranking().indexOf(player()) + 1;
+  if (karts.every(k => k.finished)) state = 'done';
+}
+
+// ---------- drawing ----------
+function drawTrack() {
+  // meadow under a night sky gradient
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#241447'); g.addColorStop(1,'#3a1d5e');
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  // stars + the berry moon (infield lake)
+  ctx.fillStyle = 'rgba(255,255,255,.75)';
+  for (let i = 0; i < 70; i++) { const sx = (i*173)%W, sy = (i*97)%H; ctx.fillRect(sx, sy, 2, 2); }
+  ctx.beginPath(); ctx.ellipse(640, 365, 265, 165, 0, 0, Math.PI*2);
+  ctx.fillStyle = '#4a2a7a'; ctx.fill();
+  ctx.beginPath(); ctx.ellipse(640, 365, 235, 140, 0, 0, Math.PI*2);
+  ctx.fillStyle = '#5d3596'; ctx.fill();
+  ctx.fillStyle = '#ffd7ef'; ctx.font = 'bold 30px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('MOONBERRY LAKE', 640, 358);
+  ctx.font = '16px sans-serif'; ctx.fillStyle = '#cdb2ff';
+  ctx.fillText('est. berry season · 3 laps', 640, 384);
+  // road: draw thick loop three times (shoulder, asphalt, centre wear)
+  const trace = (wdt, style) => {
+    ctx.beginPath();
+    for (let d = 0; d <= TRACK_LEN; d += 14) { const p = pointAt(d, 0); d === 0 ? ctx.moveTo(p.x,p.y) : ctx.lineTo(p.x,p.y); }
+    ctx.closePath(); ctx.lineWidth = wdt; ctx.strokeStyle = style; ctx.lineJoin = 'round'; ctx.stroke();
+  };
+  trace(ROAD*2 + 22, '#e8e3f5');
+  trace(ROAD*2, '#494963');
+  trace(ROAD*2 - 26, '#55556e');
+  // dashed centre line
+  ctx.setLineDash([22, 30]); trace(4, 'rgba(255,255,255,.55)'); ctx.setLineDash([]);
+  // start / finish chequers across the road at dist 0
+  const s0 = pointAt(0, 0);
+  ctx.save(); ctx.translate(s0.x, s0.y); ctx.rotate(s0.ang + Math.PI/2);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 10; c++) {
+    ctx.fillStyle = (r + c) % 2 ? '#14141c' : '#f5f5fa';
+    ctx.fillRect(-ROAD + c * (ROAD*2/10), -13 + r * 9, ROAD*2/10, 9);
+  }
+  ctx.restore();
+  // item pods
+  for (const it of items) {
+    if (it.taken) continue;
+    const p = pointAt(it.dist, it.lat);
+    const bobY = Math.sin(raceT * 3 + it.bob) * 4;
+    ctx.save(); ctx.translate(p.x, p.y + bobY);
+    ctx.fillStyle = it.kind === 'star' ? '#ffe066' : '#ff5d8f';
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#241447'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(it.kind === 'star' ? '★' : '●', 0, 5);
+    ctx.restore();
+  }
+  for (const b of bananas) {
+    ctx.fillStyle = '#ffe066'; ctx.beginPath(); ctx.arc(b.x, b.y, 9, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#c9a227'; ctx.beginPath(); ctx.arc(b.x, b.y, 4, 0, Math.PI*2); ctx.fill();
+  }
+}
+function drawKart(k) {
+  ctx.save(); ctx.translate(k.x, k.y); ctx.rotate(k.ang);
+  if (k.boostT > 0) { ctx.fillStyle = 'rgba(255,170,60,.85)'; ctx.beginPath(); ctx.moveTo(-18,0); ctx.lineTo(-34,-7); ctx.lineTo(-34,7); ctx.closePath(); ctx.fill(); }
+  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(2, 4, 21, 13, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#191922';
+  [[-13,-13],[13,-13],[-13,13],[13,13]].forEach(w => ctx.fillRect(w[0]-5, w[1]-3, 10, 6));
+  ctx.fillStyle = k.color;
+  ctx.beginPath(); ctx.roundRect(-19, -12, 38, 24, 8); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.beginPath(); ctx.roundRect(2, -8, 10, 16, 4); ctx.fill();
+  ctx.fillStyle = '#241447'; ctx.beginPath(); ctx.arc(-4, 0, 6.5, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+  // name tag
+  ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = k.isPlayer ? '#ffe066' : 'rgba(255,255,255,.85)';
+  ctx.fillText(k.name, k.x, k.y - 24);
+  if (k.isPlayer) { ctx.fillStyle = '#ffe066'; ctx.beginPath(); ctx.moveTo(k.x-6, k.y-40); ctx.lineTo(k.x+6, k.y-40); ctx.lineTo(k.x, k.y-31); ctx.closePath(); ctx.fill(); }
+}
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(16,10,34,.78)'; ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.stroke();
+}
+function drawHUD() {
+  const p = player();
+  panel(16, 14, 252, 108);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+  ctx.font = 'bold 25px sans-serif';
+  ctx.fillText('LAP ' + Math.min(p.lap, TOTAL_LAPS) + ' / ' + TOTAL_LAPS, 30, 48);
+  ctx.font = 'bold 19px sans-serif'; ctx.fillStyle = '#ffe066';
+  ctx.fillText('POS ' + playerRank + ' / 8', 30, 76);
+  ctx.font = '14px sans-serif'; ctx.fillStyle = '#d9ccff';
+  ctx.fillText('TIME ' + fmt(raceClock) + '   BEST ' + fmt(p.bestLap), 30, 100);
+  panel(W - 216, 14, 200, 62);
+  ctx.font = 'bold 16px sans-serif'; ctx.fillStyle = '#fff';
+  ctx.fillText(p.item ? ('ITEM: ' + (p.item === 'star' ? '★ STAR BOOST' : '● BERRY TRAP')) : 'ITEM: —', W-200, 40);
+  ctx.font = '13px sans-serif'; ctx.fillStyle = '#d9ccff';
+  ctx.fillText(p.item ? 'press SPACE to use' : 'drive over a pod to pick up', W-200, 62);
+  // live standings, right side
+  panel(W - 216, 88, 200, 168);
+  ctx.font = 'bold 14px sans-serif'; ctx.fillStyle = '#ffe066'; ctx.fillText('STANDINGS', W-200, 110);
+  ctx.font = '13px sans-serif';
+  ranking().forEach((k, idx) => {
+    ctx.fillStyle = k.isPlayer ? '#ffe066' : '#e8e2ff';
+    ctx.fillText((idx+1) + '. ' + k.name + (k.finished ? '  ' + fmt(k.finishTime) : '  L' + Math.min(k.lap, TOTAL_LAPS)), W-200, 132 + idx * 16);
+  });
+  // speed bar
+  panel(16, H - 52, 230, 36);
+  ctx.fillStyle = '#5de8d2'; ctx.fillRect(28, H - 40, Math.max(0, Math.min(1, p.speed / 380)) * 150, 12);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 13px sans-serif';
+  ctx.fillText(Math.round(Math.abs(p.speed) * 0.36) + ' km/h', 188, H - 29);
+}
+function drawTitle() {
+  drawTrack();
+  [...karts].sort((a,b)=>a.y-b.y).forEach(drawKart);
+  ctx.fillStyle = 'rgba(12,6,26,.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe066'; ctx.font = 'bold 62px sans-serif';
+  ctx.fillText('MOONBERRY KART DASH', W/2, 150);
+  ctx.fillStyle = '#fff'; ctx.font = '22px sans-serif';
+  ctx.fillText('A night race around Moonberry Lake — 8 karts, 3 laps, pods and traps.', W/2, 192);
+  ctx.font = '18px sans-serif'; ctx.fillStyle = '#d9ccff';
+  ctx.fillText('Drive: ↑↓←→ or WASD · Item: SPACE · Star = boost, Berry = drop a trap behind you', W/2, 228);
+  ctx.fillText('Stay on the dark road — the grass is sticky berry mud.', W/2, 256);
+  panel(W/2 - 190, 560, 380, 56);
+  ctx.fillStyle = '#ffe066'; ctx.font = 'bold 22px sans-serif';
+  ctx.fillText('ENTER / TAP — START RACE', W/2, 596);
+  statusEl.textContent = 'Moonberry Kart Dash title screen. Press Enter to start.';
+}
+function drawCount() {
+  drawTrack(); karts.forEach(drawKart); drawHUD();
+  ctx.fillStyle = 'rgba(12,6,26,.35)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#ffe066'; ctx.font = 'bold 110px sans-serif';
+  ctx.fillText(countdown > 0.4 ? String(Math.ceil(countdown - 0.2)) : 'GO!', W/2, H/2);
+}
+function drawDone() {
+  drawTrack(); karts.forEach(drawKart);
+  ctx.fillStyle = 'rgba(12,6,26,.62)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#ffe066'; ctx.font = 'bold 48px sans-serif';
+  const pr = ranking().indexOf(player()) + 1;
+  ctx.fillText(pr === 1 ? '🏆 YOU WIN — 1ST PLACE!' : 'FINISH — YOU PLACED ' + pr + (pr===2?'ND':pr===3?'RD':'TH'), W/2, 120);
+  panel(W/2 - 230, 150, 460, 300);
+  ctx.font = 'bold 19px sans-serif'; ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+  ctx.fillText('FINAL RESULTS', W/2 - 200, 186);
+  ctx.font = '17px sans-serif';
+  ranking().forEach((k, idx) => {
+    ctx.fillStyle = k.isPlayer ? '#ffe066' : '#e8e2ff';
+    ctx.fillText((idx+1) + '.  ' + k.name.padEnd(6) + '  ' + fmt(k.finishTime) + (k.bestLap ? '   best lap ' + fmt(k.bestLap) : ''), W/2 - 200, 222 + idx * 27);
+  });
+  ctx.textAlign = 'center'; ctx.fillStyle = '#d9ccff'; ctx.font = '17px sans-serif';
+  ctx.fillText('ENTER — race again', W/2, 492);
+  statusEl.textContent = 'Race finished. You placed ' + pr + ' of 8.';
+}
+function frame() {
+  if (state === 'title') drawTitle();
+  else if (state === 'count') drawCount();
+  else if (state === 'done') drawDone();
+  else { drawTrack(); [...karts].sort((a,b)=>a.y-b.y).forEach(drawKart); drawHUD(); }
+}
+
+// ---------- main loop + screenshot staging ----------
+resetRace();
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  update(dt); frame();
+  requestAnimationFrame(loop);
+}
+if (shot === 'start') {
+  frame();
+} else if (shot === 'play') {
+  // deterministic mid-race scene: run the sim forward with a simple autopilot
+  state = 'race';
+  const auto = setInterval(() => {}, 9999); clearInterval(auto);
+  const step = 1/30;
+  for (let t = 0; t < 26; t += step) {
+    // autopilot for the player: steer like the AI toward a point ahead
+    const p = player();
+    const aim = pointAt(p.dist + 95, Math.sin(t * 0.7) * 16);
+    let want = Math.atan2(aim.y - p.y, aim.x - p.x);
+    let diff = want - p.ang;
+    while (diff > Math.PI) diff -= Math.PI*2;
+    while (diff < -Math.PI) diff += Math.PI*2;
+    p.ang += Math.max(-2.4*step, Math.min(2.4*step, diff * 4 * step * 3));
+    p.speed += (250 - p.speed) * Math.min(1, step * 1.8);
+    raceClock += step; raceT += step;
+    for (const k of karts) { if (!k.isPlayer) stepKart(k, step); else {
+      p.x += Math.cos(p.ang) * p.speed * step; p.y += Math.sin(p.ang) * p.speed * step;
+      const nr = nearestOnTrack(p.x, p.y);
+      if (p.dist > TRACK_LEN - 120 && nr.d < 120) { p.lap++; p.lastLap = raceClock - p.lapStart; p.lapStart = raceClock; p.bestLap = p.lastLap; }
+      p.dist = nr.d;
+    } }
+    if (t > 12 && !player().item) player().item = 'star';
+  }
+  playerRank = ranking().indexOf(player()) + 1;
+  frame();
+} else if (shot === 'end') {
+  state = 'race';
+  const step = 1/30;
+  // fast-forward a whole race with everyone on autopilot until all finish
+  for (let t = 0; t < 300 && !karts.every(k => k.finished); t += step) {
+    raceClock += step; raceT += step;
+    for (const k of karts) {
+      if (k.isPlayer) {
+        const aim = pointAt(k.dist + 95, Math.sin(t * 0.6) * 14);
+        let want = Math.atan2(aim.y - k.y, aim.x - k.x);
+        let diff = want - k.ang;
+        while (diff > Math.PI) diff -= Math.PI*2;
+        while (diff < -Math.PI) diff += Math.PI*2;
+        k.ang += Math.max(-2.4*step, Math.min(2.4*step, diff * 4 * step * 3));
+        k.speed += (262 - k.speed) * Math.min(1, step * 1.8);
+        k.x += Math.cos(k.ang) * k.speed * step; k.y += Math.sin(k.ang) * k.speed * step;
+        const nr = nearestOnTrack(k.x, k.y);
+        if (k.dist > TRACK_LEN - 120 && nr.d < 120) {
+          k.lap++; k.lastLap = raceClock - k.lapStart; k.lapStart = raceClock;
+          if (!k.bestLap || k.lastLap < k.bestLap) k.bestLap = k.lastLap;
+          if (k.lap > TOTAL_LAPS && !k.finished) { k.finished = true; k.finishTime = raceClock; }
+        }
+        k.dist = nr.d;
+      } else stepKart(k, step);
+    }
+  }
+  karts.forEach(k => { if (!k.finished) { k.finished = true; k.finishTime = raceClock + 5 + k.i; } });
+  state = 'done';
+  frame();
+} else {
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
